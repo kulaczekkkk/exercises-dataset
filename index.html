@@ -292,6 +292,9 @@
   <!-- STAŁY PASEK TRENINGU: nagłówek + timer przerwy (poza przewijaną treścią, zawsze na wierzchu) -->
   <div id="workout-topbar" class="hidden fixed left-0 right-0 top-0 z-[55] topbar-solid" style="padding-top: max(10px, env(safe-area-inset-top));"></div>
 
+  <!-- PRZEGLĄDARKA ZDJĘĆ (pełny ekran) -->
+  <div id="photo-viewer" class="hidden fixed inset-0 z-[80] bg-black flex flex-col"></div>
+
   <!-- WBUDOWANA KLAWIATURA NUMERYCZNA -->
   <div id="app-keypad" class="hidden fixed left-0 right-0 bottom-0 z-[60] kbd-solid" style="padding-bottom: max(10px, env(safe-area-inset-bottom));">
     <div class="max-w-md mx-auto px-3 pt-2.5 pb-1 grid grid-cols-4 gap-2">
@@ -3913,38 +3916,81 @@ async function openBodyProgressModal() {
   `);
 }
 
-async function openProgressPhotosModal() {
-  const photos = await db.photos.orderBy('date').reverse().toArray();
+// ============================================================================
+// GALERIA ZDJĘĆ SYLWETKI: grupy po dacie, podgląd przed zapisem, przeglądarka pełnoekranowa
+// ============================================================================
+let galleryDraft = { photos: [], date: null, weight: null };
+let viewerState = { photos: [], index: 0 };
+
+function sortPhotosChrono(list) {
+  return list.sort((a, b) => String(a.date || '').localeCompare(String(b.date || '')) || (a.id - b.id));
+}
+
+async function openProgressPhotosModal(preserveScroll = false) {
+  const ov = document.getElementById('modal-overlay');
+  const prevScroll = preserveScroll && ov ? ov.scrollTop : 0;
+
+  const photos = sortPhotosChrono(await db.photos.toArray());
   const measurements = await db.measurements.orderBy('date').reverse().toArray();
   const defaultWeight = measurements.length ? measurements[0].weight : '';
+  if (!galleryDraft.date) galleryDraft.date = toLocalIso(new Date());
+  if (galleryDraft.weight === null) galleryDraft.weight = defaultWeight;
+
+  // grupy po dacie (najnowsze na górze)
+  const groups = {};
+  photos.forEach(p => {
+    const key = p.date || 'bez daty';
+    if (!groups[key]) groups[key] = [];
+    groups[key].push(p);
+  });
+  const dates = Object.keys(groups).sort().reverse();
+
+  const draftThumbs = galleryDraft.photos.map((u, i) => `
+    <div class="relative aspect-[3/4] rounded-2xl overflow-hidden border border-striveOrange">
+      <img src="${u}" class="w-full h-full object-cover">
+      <button onclick="removeGalleryDraftPhoto(${i})" class="absolute top-1 right-1 bg-black/70 text-white text-xs w-6 h-6 rounded-full">✕</button>
+    </div>`).join('');
+
+  const draftHtml = galleryDraft.photos.length ? `
+    <div class="mt-1">
+      <div class="text-xs font-bold text-striveOrange mb-2">Do zapisania: ${galleryDraft.photos.length} (${galleryDraft.date})</div>
+      <div class="grid grid-cols-3 gap-2 mb-2.5">${draftThumbs}</div>
+      <button onclick="saveGalleryDraft()" class="w-full liquid-orange-btn text-white font-bold py-3 rounded-2xl text-sm">✓ Zapisz ${galleryDraft.photos.length} ${galleryDraft.photos.length === 1 ? 'zdjęcie' : 'zdjęć'}</button>
+    </div>` : '';
 
   const compareHtml = photos.length >= 2 ? `
     <div class="bg-bgCard rounded-3xl p-3.5 mb-4">
-      <div class="text-xs font-bold text-striveTeal mb-2 uppercase">Porównanie Sylwetki (Pierwsze vs Ostatnie)</div>
+      <div class="text-xs font-bold text-striveTeal mb-2 uppercase">Porównanie: pierwsze vs ostatnie</div>
       <div class="grid grid-cols-2 gap-2">
-        <div>
-          <img src="${photos[photos.length - 1].dataUrl}" class="w-full h-48 object-cover rounded-2xl">
-          <div class="text-[11px] text-center mt-1 font-semibold">${photos[photos.length - 1].date} · ${photos[photos.length - 1].weight} kg</div>
+        <div onclick="openPhotoViewer(${photos[0].id})" class="cursor-pointer">
+          <img src="${photos[0].dataUrl}" class="w-full h-48 object-cover rounded-2xl">
+          <div class="text-[11px] text-center mt-1 font-semibold">${photos[0].date}${photos[0].weight ? ` · ${photos[0].weight} kg` : ''}</div>
         </div>
-        <div>
-          <img src="${photos[0].dataUrl}" class="w-full h-48 object-cover rounded-2xl border border-striveOrange">
-          <div class="text-[11px] text-center mt-1 font-semibold text-striveOrange">${photos[0].date} · ${photos[0].weight} kg</div>
+        <div onclick="openPhotoViewer(${photos[photos.length - 1].id})" class="cursor-pointer">
+          <img src="${photos[photos.length - 1].dataUrl}" class="w-full h-48 object-cover rounded-2xl border border-striveOrange">
+          <div class="text-[11px] text-center mt-1 font-semibold text-striveOrange">${photos[photos.length - 1].date}${photos[photos.length - 1].weight ? ` · ${photos[photos.length - 1].weight} kg` : ''}</div>
         </div>
       </div>
-    </div>
-  ` : '';
+      <button onclick="openPhotoViewer(${photos[0].id})" class="w-full liquid-pill text-white text-xs font-bold py-2.5 rounded-2xl mt-3">▶ Przewijaj wszystkie (${photos.length})</button>
+    </div>` : '';
 
-  const gridHtml = photos.map(p => `
-    <div class="bg-bgCard rounded-3xl p-2 relative">
-      <img src="${p.dataUrl}" class="w-full h-44 object-cover rounded-2xl mb-1.5">
-      <button onclick="deleteSinglePhoto(${p.id})" class="absolute top-3.5 right-3.5 bg-black/60 text-white text-xs w-6 h-6 rounded-full">✕</button>
-      <div class="flex justify-between items-center text-xs px-1">
-        <span class="font-bold text-white">${p.weight ? `${p.weight} kg` : 'Sylwetka'}</span>
-        <span class="text-gray-400">${p.date}</span>
-      </div>
-    </div>
-  `).join('');
+  const groupsHtml = dates.map(d => {
+    const list = groups[d];
+    const w = (list.find(x => Number(x.weight) > 0) || {}).weight;
+    const thumbs = list.map(ph => `
+      <img src="${ph.dataUrl}" loading="lazy" onclick="openPhotoViewer(${ph.id})"
+        class="w-full aspect-[3/4] object-cover rounded-2xl border border-white/15 cursor-pointer active:scale-95 transition">`).join('');
+    return `
+      <div class="bg-bgCard rounded-3xl p-3 mb-3">
+        <div class="flex justify-between items-center text-xs px-1 mb-2">
+          <span class="font-bold text-white">📅 ${d}</span>
+          <span class="text-gray-300">${w ? `${w} kg · ` : ''}${list.length} ${list.length === 1 ? 'zdjęcie' : 'zdjęć'}</span>
+        </div>
+        <div class="grid grid-cols-3 gap-2">${thumbs}</div>
+      </div>`;
+  }).join('');
 
+  state.galleryOpen = false;
   openModal(`
     <div class="flex justify-between items-center mb-4">
       <button onclick="closeModal()" class="text-2xl">✕</button>
@@ -3956,51 +4002,162 @@ async function openProgressPhotosModal() {
       <div class="grid grid-cols-2 gap-2">
         <div>
           <label class="text-[10px] text-gray-400 block mb-0.5">Data zdjęcia</label>
-          <input id="direct-photo-date" type="date" value="${toLocalIso(new Date())}" class="w-full bg-bgInput rounded-xl p-2 text-xs font-bold text-white">
+          <input type="date" value="${galleryDraft.date}" oninput="galleryDraft.date = this.value" class="w-full bg-bgInput rounded-xl p-2 text-xs font-bold text-white">
         </div>
         <div>
           <label class="text-[10px] text-gray-400 block mb-0.5">Waga w tym dniu (kg)</label>
-          <input id="direct-photo-weight" type="number" step="0.1" placeholder="np. 85" value="${defaultWeight}" class="w-full bg-bgInput rounded-xl p-2 text-xs font-bold text-center text-white">
+          <input type="number" step="0.1" placeholder="np. 85" value="${galleryDraft.weight}" oninput="galleryDraft.weight = this.value" class="w-full bg-bgInput rounded-xl p-2 text-xs font-bold text-center text-white">
         </div>
       </div>
       <div class="grid grid-cols-2 gap-2">
         <label class="liquid-pill text-white text-center text-xs font-bold py-3 rounded-2xl cursor-pointer active:scale-95 transition flex items-center justify-center gap-1.5">
           📷 Zrób aparatem
-          <input type="file" accept="image/*" capture="environment" onchange="addDirectGalleryPhotos(event)" class="hidden">
+          <input type="file" accept="image/*" capture="environment" onchange="attachGalleryPhotos(event)" class="hidden">
         </label>
         <label class="liquid-orange-btn text-white text-center text-xs font-bold py-3 rounded-2xl cursor-pointer active:scale-95 transition">
           🖼️ Wybierz z galerii
-          <input type="file" accept="image/*" multiple onchange="addDirectGalleryPhotos(event)" class="hidden">
+          <input type="file" accept="image/*" multiple onchange="attachGalleryPhotos(event)" class="hidden">
         </label>
       </div>
+      ${draftHtml}
     </div>
 
     ${compareHtml}
-    <div class="grid grid-cols-2 gap-2.5">${gridHtml || '<p class="col-span-2 text-center text-xs text-gray-400 py-10">Brak zdjęć w galerii aplikacji.</p>'}</div>
+    ${groupsHtml || '<p class="text-center text-xs text-gray-400 py-10">Brak zdjęć w galerii aplikacji.</p>'}
   `);
+  state.galleryOpen = true;
+
+  if (preserveScroll && ov) ov.scrollTop = prevScroll;
 }
 
-async function addDirectGalleryPhotos(event) {
+async function attachGalleryPhotos(event) {
   const files = Array.from(event.target.files || []);
   if (!files.length) return;
-  const dateVal = document.getElementById('direct-photo-date')?.value || toLocalIso(new Date());
-  const weightVal = parseFloat(document.getElementById('direct-photo-weight')?.value) || 0;
-
   for (const file of files) {
-    const dataUrl = await compressImageFileToDataUrl(file);
-    await db.photos.add({
-      date: dateVal,
-      weight: weightVal,
-      dataUrl
-    });
+    galleryDraft.photos.push(await compressImageFileToDataUrl(file));
   }
-  openProgressPhotosModal();
+  event.target.value = '';
+  openProgressPhotosModal(true);
 }
 
-async function deleteSinglePhoto(photoId) {
+function removeGalleryDraftPhoto(idx) {
+  galleryDraft.photos.splice(idx, 1);
+  openProgressPhotosModal(true);
+}
+
+async function saveGalleryDraft() {
+  if (!galleryDraft.photos.length) return;
+  const date = galleryDraft.date || toLocalIso(new Date());
+  const weight = parseFloat(galleryDraft.weight) || 0;
+  for (const dataUrl of galleryDraft.photos) {
+    await db.photos.add({ date, weight, dataUrl });
+  }
+  galleryDraft.photos = [];
+  openProgressPhotosModal(true);
+}
+
+// Usunięcie zdjęcia także z kopii zapisanej w pomiarze (inaczej zostałaby w danych)
+async function removePhotoEverywhere(photo) {
+  await db.photos.delete(photo.id);
+  if (photo.measurementId) {
+    const m = await db.measurements.get(photo.measurementId);
+    if (m && Array.isArray(m.photos)) {
+      await db.measurements.update(m.id, { photos: m.photos.filter(u => u !== photo.dataUrl) });
+    }
+  }
+}
+
+// ---------- Przeglądarka pełnoekranowa: przewijanie od pierwszego do ostatniego ----------
+async function openPhotoViewer(photoId) {
+  const all = sortPhotosChrono(await db.photos.toArray());
+  if (!all.length) return;
+  viewerState.photos = all;
+  let idx = all.findIndex(p => p.id === photoId);
+  if (idx < 0) idx = 0;
+  renderPhotoViewer(idx);
+}
+
+function renderPhotoViewer(startIdx) {
+  const v = document.getElementById('photo-viewer');
+  const list = viewerState.photos;
+  const n = list.length;
+  v.innerHTML = `
+    <div class="flex items-center justify-between px-4 pb-2 shrink-0" style="padding-top: max(12px, env(safe-area-inset-top));">
+      <button onclick="closePhotoViewer()" class="text-2xl text-white w-10 h-10 flex items-center justify-center">✕</button>
+      <div id="pv-counter" class="text-sm font-bold text-white"></div>
+      <button onclick="deleteViewerPhoto()" class="text-red-300 text-xs font-bold px-3 py-2 bg-red-950/60 border border-red-500/30 rounded-xl">🗑 Usuń</button>
+    </div>
+    <div id="pv-scroll" onscroll="onPhotoViewerScroll()" class="flex-1 min-h-0 flex overflow-x-auto" style="scroll-snap-type: x mandatory; -webkit-overflow-scrolling: touch;">
+      ${list.map(p => `
+        <div style="flex: 0 0 100%; scroll-snap-align: center; scroll-snap-stop: always;" class="flex items-center justify-center px-2">
+          <img src="${p.dataUrl}" loading="lazy" style="max-width: 100%; max-height: 100%; object-fit: contain;" class="rounded-xl">
+        </div>`).join('')}
+    </div>
+    <div class="shrink-0 px-4 pt-2" style="padding-bottom: max(14px, env(safe-area-inset-bottom));">
+      <div id="pv-caption" class="text-center text-sm text-white font-semibold mb-2"></div>
+      <div class="flex items-center gap-3">
+        <button onclick="goToPhoto(viewerState.index - 1)" class="text-2xl text-white w-10 h-10 bg-white/10 rounded-xl">‹</button>
+        <input id="pv-range" type="range" min="0" max="${n - 1}" value="${startIdx}" ${n < 2 ? 'disabled' : ''}
+          oninput="goToPhoto(Number(this.value), true)" class="flex-1" style="accent-color:#ff7a18;">
+        <button onclick="goToPhoto(viewerState.index + 1)" class="text-2xl text-white w-10 h-10 bg-white/10 rounded-xl">›</button>
+      </div>
+    </div>`;
+  v.classList.remove('hidden');
+  const s = document.getElementById('pv-scroll');
+  s.style.scrollSnapType = 'none';
+  s.scrollLeft = startIdx * s.clientWidth;
+  requestAnimationFrame(() => { s.style.scrollSnapType = 'x mandatory'; });
+  updatePhotoViewerInfo(startIdx);
+}
+
+function updatePhotoViewerInfo(i) {
+  const list = viewerState.photos;
+  if (!list.length) return;
+  i = Math.max(0, Math.min(list.length - 1, i));
+  viewerState.index = i;
+  const p = list[i];
+  const tag = list.length > 1 ? (i === 0 ? ' · pierwsze' : (i === list.length - 1 ? ' · ostatnie' : '')) : '';
+  const counter = document.getElementById('pv-counter');
+  const caption = document.getElementById('pv-caption');
+  const range = document.getElementById('pv-range');
+  if (counter) counter.textContent = `${i + 1} / ${list.length}`;
+  if (caption) caption.textContent = `${p.date || ''}${p.weight ? ` · ${p.weight} kg` : ''}${tag}`;
+  if (range) range.value = i;
+}
+
+function onPhotoViewerScroll() {
+  const s = document.getElementById('pv-scroll');
+  if (!s || !s.clientWidth) return;
+  updatePhotoViewerInfo(Math.round(s.scrollLeft / s.clientWidth));
+}
+
+function goToPhoto(i, instant = false) {
+  const s = document.getElementById('pv-scroll');
+  if (!s) return;
+  i = Math.max(0, Math.min(viewerState.photos.length - 1, i));
+  s.scrollTo({ left: i * s.clientWidth, behavior: instant ? 'auto' : 'smooth' });
+  updatePhotoViewerInfo(i);
+}
+
+async function deleteViewerPhoto() {
+  const idx = viewerState.index;
+  const p = viewerState.photos[idx];
+  if (!p) return;
   if (!confirm('Usunąć to zdjęcie z aplikacji?')) return;
-  await db.photos.delete(photoId);
-  openProgressPhotosModal();
+  await removePhotoEverywhere(p);
+  viewerState.photos.splice(idx, 1);
+  if (!viewerState.photos.length) {
+    closePhotoViewer();
+  } else {
+    renderPhotoViewer(Math.min(idx, viewerState.photos.length - 1));
+  }
+}
+
+function closePhotoViewer() {
+  const v = document.getElementById('photo-viewer');
+  if (v) { v.classList.add('hidden'); v.innerHTML = ''; }
+  viewerState.photos = [];
+  if (state.galleryOpen) openProgressPhotosModal(true);
 }
 
 // ============================================================================
@@ -4263,6 +4420,7 @@ function importFullBackup(event) {
 // keepWorkoutUi = true tylko dla głównego widoku treningu (zostaje pasek z timerem i klawiatura)
 // ============================================================================
 function openModal(html, keepWorkoutUi = false) {
+  state.galleryOpen = false;
   if (!keepWorkoutUi) {
     closeKeypad();
     hideWorkoutTopbar();
@@ -4272,6 +4430,7 @@ function openModal(html, keepWorkoutUi = false) {
 }
 
 function closeModal() {
+  state.galleryOpen = false;
   closeKeypad();
   hideWorkoutTopbar();
   document.getElementById('modal-overlay').classList.add('hidden');
