@@ -192,7 +192,7 @@ Priorytety rozwoju:
 **Przeznaczenie:** Planowanie i monitorowanie treningów siłowych  
 **Interfejs:** Liquid Glass  
 **Baza danych:** IndexedDB  
-**Autor:** Wiktor Kułak
+**Autor:** Wiktor Kułak indeks.html cała reszta FORK!!!
 
 ---
 
