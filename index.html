@@ -366,6 +366,7 @@ let state = {
   tempMeasurementPhotos: [],
   exerciseFilterCat: 'ALL',
   exerciseFilterPart: 'ALL',
+  showSecondaryExerciseMatches: false,
   exerciseSearch: '',
   exerciseDisplayLimit: 80,
   sharedAudioCtx: null,
@@ -999,8 +1000,13 @@ function renderAnatomicalMuscleMap(exercisesList = [], customTitle = '🧬 Ciepl
   const slugIntensityPoints = {};
 
   exercisesList.forEach(ex => {
-    // Odrzucamy serie rozgrzewkowe ('R') - liczą się wyłącznie robocze ('N') oraz drop sety ('D')
-    const validSets = (ex.sets || []).filter(s => String(s.type || 'N').toUpperCase() !== 'R');
+    // W mapie liczymy wyłącznie wykonane serie robocze i drop sety.
+    // Brak pola done oznacza stary zapis historyczny (ukończony trening).
+    const validSets = (ex.sets || []).filter(s => {
+      const type = String(s.type || 'N').toUpperCase();
+      const completed = s.done === true || typeof s.done === 'undefined';
+      return completed && !s.skipped && type !== 'R';
+    });
     const setsCount = validSets.length;
 
     if (setsCount > 0) {
@@ -2279,6 +2285,8 @@ async function openRoutineCreatorModal(editRoutineId = null) {
     if (!cloned.warmupRestSec) cloned.warmupRestSec = 60;
     if (!cloned.workingRestSec) cloned.workingRestSec = 120;
     cloned.exercises = (cloned.exercises || []).map(item => {
+      if (!item.instanceId) item.instanceId = createRoutineExerciseInstanceId();
+      if (typeof item.individual !== 'boolean') item.individual = false;
       if (!item.setsList || !item.setsList.length) {
         item.setsList = Array.from({ length: item.sets || 3 }, () => ({
           type: 'N',
@@ -2327,6 +2335,7 @@ async function renderRoutineDraftModal(preserveModalScroll = false) {
     }
 
     const defaultExRange = item.setsList.find(s => (s.type || 'N') === 'N')?.reps || '8-10';
+    const exerciseRest = Number(item.restSec) > 0 ? Number(item.restSec) : '';
 
     const setsHtml = item.setsList.map((s, sIdx) => {
       const badge = getSetBadgeInfo(item.setsList, sIdx);
@@ -2389,6 +2398,22 @@ async function renderRoutineDraftModal(preserveModalScroll = false) {
         </div>
 
         <div class="divide-y divide-white/5">${setsHtml}</div>
+
+        <label class="mt-3 flex items-start gap-2.5 rounded-2xl bg-striveTeal/10 border border-striveTeal/30 p-3 cursor-pointer">
+          <input type="checkbox" ${item.individual ? 'checked' : ''} onchange="state.routineDraft.exercises[${exIdx}].individual = this.checked; renderRoutineDraftModal(true)" class="mt-0.5 accent-teal-400 w-4 h-4 shrink-0">
+          <span class="min-w-0"><span class="block text-xs font-bold text-striveTeal">Indywidualne wyniki</span><span class="block text-[10px] text-gray-300 mt-0.5">To ćwiczenie będzie korzystać wyłącznie z historii tego wystąpienia w tej rutynie/dniu. Nie pobierze ciężarów ani progresji z innych treningów.</span></span>
+        </label>
+
+        <div class="mt-3 rounded-2xl bg-white/5 border border-white/10 p-2.5">
+          <label class="text-[11px] font-bold text-striveTeal block mb-1">⏱ Własna przerwa dla tego ćwiczenia (sekundy)</label>
+          <div class="flex items-center gap-2">
+            <input type="number" min="15" max="900" step="15" placeholder="Domyślna z rutyny" value="${exerciseRest}"
+              onchange="setDraftExerciseRest(${exIdx}, this.value)"
+              class="flex-1 min-w-0 bg-bgInput rounded-xl p-2 text-center text-sm font-bold text-white">
+            <button onclick="setDraftExerciseRest(${exIdx}, '')" class="text-[10px] bg-white/10 rounded-xl px-2.5 py-2 text-gray-300">Reset</button>
+          </div>
+          <p class="text-[10px] text-gray-400 mt-1">Puste pole = rozgrzewka ${d.warmupRestSec || 60}s / seria robocza ${d.workingRestSec || 120}s.</p>
+        </div>
 
         <div class="grid grid-cols-3 gap-1.5 mt-2.5 pt-1">
           <button onclick="addDraftSet(${exIdx}, 'R')" class="bg-striveOrange/15 border border-striveOrange/40 text-striveOrange text-[11px] font-bold py-1.5 rounded-xl">+ Rozgrzewka (R)</button>
@@ -2555,6 +2580,36 @@ function addPlaceholderToDraft() {
   renderRoutineDraftModal(true);
 }
 
+// Wyszukiwanie ćwiczeń z debounce i zachowaniem fokusu/kursora.
+let exerciseSearchDebounceTimer = null;
+let exerciseSearchRenderToken = 0;
+function scheduleExerciseSearch(input, inPicker = false) {
+  state.exerciseSearch = input.value;
+  state.exerciseDisplayLimit = 80;
+  const cursorStart = input.selectionStart ?? input.value.length;
+  const cursorEnd = input.selectionEnd ?? cursorStart;
+  const token = ++exerciseSearchRenderToken;
+  clearTimeout(exerciseSearchDebounceTimer);
+  exerciseSearchDebounceTimer = setTimeout(async () => {
+    if (token !== exerciseSearchRenderToken) return;
+    if (inPicker) {
+      await renderExercisePickerModal(false);
+      const nextInput = document.getElementById('picker-exercise-search');
+      if (nextInput) {
+        nextInput.focus({ preventScroll: true });
+        try { nextInput.setSelectionRange(cursorStart, cursorEnd); } catch (_) {}
+      }
+    } else {
+      await renderCurrentView();
+      const nextInput = document.getElementById('catalog-exercise-search');
+      if (nextInput) {
+        nextInput.focus({ preventScroll: true });
+        try { nextInput.setSelectionRange(cursorStart, cursorEnd); } catch (_) {}
+      }
+    }
+  }, 220);
+}
+
 async function openExercisePickerForDraft() {
   state.pickerSelectedIds = [];
   state.pickerSupersetMode = false;
@@ -2578,7 +2633,7 @@ async function renderExercisePickerModal(preserveScroll = true) {
 
   const filtered = allEx.filter(e => {
     const matchCat = state.exerciseFilterCat === 'ALL' || e.category === state.exerciseFilterCat;
-    const matchPart = state.exerciseFilterPart === 'ALL' || e.bodyPart === state.exerciseFilterPart || (Array.isArray(e.secondaryMuscles) && e.secondaryMuscles.includes(state.exerciseFilterPart));
+    const matchPart = state.exerciseFilterPart === 'ALL' || e.bodyPart === state.exerciseFilterPart || (state.showSecondaryExerciseMatches && Array.isArray(e.secondaryMuscles) && e.secondaryMuscles.includes(state.exerciseFilterPart));
     const matchSearch = !q || e.name.toLowerCase().includes(q) || (e.bodyPart && e.bodyPart.toLowerCase().includes(q));
     return matchCat && matchPart && matchSearch;
   });
@@ -2621,8 +2676,8 @@ async function renderExercisePickerModal(preserveScroll = true) {
     </div>
 
     <div class="flex gap-2 mb-2.5">
-      <input type="text" placeholder="🔍 Szukaj ćwiczenia..." value="${state.exerciseSearch}"
-        oninput="state.exerciseSearch = this.value; state.exerciseDisplayLimit = 80; renderExercisePickerModal(false)"
+      <input id="picker-exercise-search" type="text" placeholder="🔍 Szukaj ćwiczenia..." value="${state.exerciseSearch}"
+        oninput="scheduleExerciseSearch(this, true)"
         class="flex-1 bg-bgInput rounded-2xl px-3.5 py-2 text-sm">
     </div>
 
@@ -2636,6 +2691,10 @@ async function renderExercisePickerModal(preserveScroll = true) {
         ${parts.filter(p => p !== 'ALL').map(p => `<option value="${p}" ${state.exerciseFilterPart === p ? 'selected' : ''}>${p}</option>`).join('')}
       </select>
     </div>
+    <label class="flex items-center gap-2 text-xs text-gray-300 mb-3 cursor-pointer">
+      <input type="checkbox" ${state.showSecondaryExerciseMatches ? 'checked' : ''} onchange="state.showSecondaryExerciseMatches = this.checked; state.exerciseDisplayLimit = 80; renderExercisePickerModal(false)" class="accent-orange-500 w-4 h-4">
+      Uwzględnij także ćwiczenia, w których wybrana partia jest mięśniem pobocznym
+    </label>
 
     <div id="picker-exercises-scroll" onscroll="state.pickerScrollTop = this.scrollTop" class="space-y-2 max-h-[52vh] overflow-y-auto pb-4">
       ${rowsHtml}
@@ -2702,6 +2761,8 @@ function confirmPickerExercises() {
   state.pickerSelectedIds.forEach(id => {
     state.routineDraft.exercises.push({
       exId: id,
+      instanceId: createRoutineExerciseInstanceId(),
+      individual: false,
       superset: state.pickerSupersetMode,
       setsList: [
         { type: 'N', reps: '8-10', weight: '' },
@@ -2710,6 +2771,18 @@ function confirmPickerExercises() {
       ]
     });
   });
+  renderRoutineDraftModal(true);
+}
+
+function createRoutineExerciseInstanceId() {
+  return 'rx_' + Date.now().toString(36) + '_' + Math.random().toString(36).slice(2, 10);
+}
+
+async function setDraftExerciseRest(exIdx, value) {
+  const ex = state.routineDraft && state.routineDraft.exercises[exIdx];
+  if (!ex) return;
+  const seconds = Number(value);
+  ex.restSec = Number.isFinite(seconds) && seconds >= 15 ? Math.min(900, Math.round(seconds / 15) * 15) : null;
   renderRoutineDraftModal(true);
 }
 
@@ -2784,7 +2857,7 @@ async function renderExercisesView() {
 
   const filtered = allEx.filter(e => {
     const matchCat = state.exerciseFilterCat === 'ALL' || e.category === state.exerciseFilterCat;
-    const matchPart = state.exerciseFilterPart === 'ALL' || e.bodyPart === state.exerciseFilterPart || (Array.isArray(e.secondaryMuscles) && e.secondaryMuscles.includes(state.exerciseFilterPart));
+    const matchPart = state.exerciseFilterPart === 'ALL' || e.bodyPart === state.exerciseFilterPart || (state.showSecondaryExerciseMatches && Array.isArray(e.secondaryMuscles) && e.secondaryMuscles.includes(state.exerciseFilterPart));
     const matchSearch = !q || e.name.toLowerCase().includes(q) || (e.bodyPart && e.bodyPart.toLowerCase().includes(q));
     return matchCat && matchPart && matchSearch;
   });
@@ -2817,8 +2890,8 @@ async function renderExercisesView() {
     </div>
 
     <div class="flex gap-2 mb-2.5">
-      <input type="text" placeholder="🔍 Szukaj w ${allEx.length} ćwiczeniach..." value="${state.exerciseSearch}"
-        oninput="state.exerciseSearch = this.value; state.exerciseDisplayLimit = 80; renderCurrentView()"
+      <input id="catalog-exercise-search" type="text" placeholder="🔍 Szukaj w ${allEx.length} ćwiczeniach..." value="${state.exerciseSearch}"
+        oninput="scheduleExerciseSearch(this, false)"
         class="flex-1 bg-bgInput rounded-2xl px-3.5 py-2.5 text-sm text-white">
     </div>
 
@@ -2832,6 +2905,10 @@ async function renderExercisesView() {
         ${parts.filter(p => p !== 'ALL').map(p => `<option value="${p}" ${state.exerciseFilterPart === p ? 'selected' : ''}>${p}</option>`).join('')}
       </select>
     </div>
+    <label class="flex items-center gap-2 text-xs text-gray-300 mb-3 cursor-pointer">
+      <input type="checkbox" ${state.showSecondaryExerciseMatches ? 'checked' : ''} onchange="state.showSecondaryExerciseMatches = this.checked; state.exerciseDisplayLimit = 80; renderCurrentView()" class="accent-orange-500 w-4 h-4">
+      Uwzględnij także ćwiczenia, w których wybrana partia jest mięśniem pobocznym
+    </label>
 
     <div class="space-y-2">
       ${listHtml}
@@ -3017,7 +3094,13 @@ async function startWorkout(routineId) {
     let lastAllSets = [];
     if (!item.isPlaceholder) {
       for (const w of pastWorkouts) {
-        const found = (w.exercises || []).find(e => Number(e.exId) === Number(item.exId));
+        const found = (w.exercises || []).find(e => {
+          if (Number(e.exId) !== Number(item.exId)) return false;
+          if (item.individual) {
+            return Number(w.routineId) === Number(routine.id) && e.routineExerciseId === item.instanceId;
+          }
+          return true;
+        });
         if (found && found.sets && found.sets.length) {
           lastAllSets = found.sets;
           break;
@@ -3060,14 +3143,15 @@ async function startWorkout(routineId) {
           reps: prevSame ? prevSame.reps : range.min,
           done: false,
           prevText: prevSame ? `${prevSame.weight}kg x ${prevSame.reps}` : '—',
-          hintText: setType === 'R' ? `Rozgrzewka (${warmupRest}s)` : `Drop set (${warmupRest}s)`
+          hintText: setType === 'R' ? `Rozgrzewka (${Number(item.restSec) >= 15 ? item.restSec : warmupRest}s)` : `Drop set (${Number(item.restSec) >= 15 ? item.restSec : warmupRest}s)`
         };
       }
 
       const prevWork = lastWorkingSets[workIdx] || lastWorkingSets[lastWorkingSets.length - 1] || null;
       workIdx++;
 
-      const savedNextWeight = exObj.nextTargetWeight ? Number(exObj.nextTargetWeight) : null;
+      const savedNextWeightRaw = item.individual ? item.nextTargetWeight : exObj.nextTargetWeight;
+      const savedNextWeight = savedNextWeightRaw ? Number(savedNextWeightRaw) : null;
 
       if (!prevWork && !savedNextWeight) {
         return {
@@ -3122,6 +3206,8 @@ async function startWorkout(routineId) {
 
     return {
       exId: exObj.id,
+      routineExerciseId: item.instanceId || null,
+      individual: Boolean(item.individual),
       name: exObj.name,
       bodyPart: exObj.bodyPart,
       secondaryMuscles: exObj.secondaryMuscles || [],
@@ -3130,6 +3216,7 @@ async function startWorkout(routineId) {
       imageUrl: exObj.imageUrl,
       isPlaceholder: Boolean(item.isPlaceholder),
       superset: Boolean(item.superset),
+      restSec: Number(item.restSec) >= 15 ? Number(item.restSec) : null,
       sets
     };
   });
@@ -3161,7 +3248,7 @@ function openActiveWorkoutModal(preserveScroll = false) {
     const setsRows = ex.sets.map((s, sIdx) => {
       const badge = getSetBadgeInfo(ex.sets, sIdx);
       return `
-        <div class="grid grid-cols-12 items-center gap-1.5 py-2 border-b border-white/5 ${s.done ? 'bg-striveGreen/15 rounded-2xl px-1' : ''}">
+        <div class="grid grid-cols-12 items-center gap-1.5 py-2 border-b border-white/5 ${s.done ? 'bg-striveGreen/15 rounded-2xl px-1' : (s.skipped ? 'bg-red-500/10 rounded-2xl px-1 opacity-70' : '')}">
           <div class="col-span-2 flex justify-center">
             <button onclick="cycleActiveWorkoutSetType(${exIdx}, ${sIdx})"
               class="w-8 h-8 rounded-xl font-extrabold text-xs flex items-center justify-center transition active:scale-90 ${badge.classes}">
@@ -3183,8 +3270,10 @@ function openActiveWorkoutModal(preserveScroll = false) {
               class="kbd-input w-full bg-bgInput rounded-xl py-1.5 text-center text-sm font-bold text-white">
           </div>
           <div class="col-span-2 flex justify-end gap-1">
-            <button onclick="toggleSetDone(${exIdx}, ${sIdx})"
-              class="w-9 h-8 rounded-xl font-bold text-sm flex items-center justify-center active:scale-90 transition ${s.done ? 'bg-striveGreen text-black shadow-[0_0_12px_rgba(50,215,75,0.5)]' : 'bg-white/10 text-gray-300'}">
+            <button onclick="toggleSetSkipped(${exIdx}, ${sIdx})" title="Oznacz jako pominiętą"
+              class="w-7 h-8 rounded-xl font-bold text-xs flex items-center justify-center active:scale-90 transition ${s.skipped ? 'bg-red-500/30 text-red-300 ring-1 ring-red-400/50' : 'bg-white/5 text-gray-500'}">×</button>
+            <button onclick="toggleSetDone(${exIdx}, ${sIdx})" title="Oznacz jako wykonaną"
+              class="w-8 h-8 rounded-xl font-bold text-sm flex items-center justify-center active:scale-90 transition ${s.done ? 'bg-striveGreen text-black shadow-[0_0_12px_rgba(50,215,75,0.5)]' : 'bg-white/10 text-gray-300'}">
               ✓
             </button>
           </div>
@@ -3198,7 +3287,7 @@ function openActiveWorkoutModal(preserveScroll = false) {
             ${renderAnimatedExerciseThumb(ex, 'w-12 h-12')}
             <div class="min-w-0">
               <h3 class="font-bold text-sm text-striveTeal leading-tight break-words">${ex.superset ? '🔗 ' : ''}${ex.name}</h3>
-              <span class="text-[11px] text-gray-400">${ex.bodyPart} · ⏱ R: ${w.warmupRestSec}s / Robocza: ${w.workingRestSec}s</span>
+              <span class="text-[11px] text-gray-400">${ex.bodyPart} · ⏱ ${Number(ex.restSec) >= 15 ? `Przerwa: ${ex.restSec}s (własna)` : `R: ${w.warmupRestSec}s / Robocza: ${w.workingRestSec}s`}</span>
             </div>
           </div>
           <button onclick="swapExerciseInFlight(${exIdx}, '${ex.bodyPart}')" class="text-[11px] bg-white/10 px-2.5 py-1.5 rounded-xl text-gray-200 shrink-0">⇄ Zamień</button>
@@ -3291,8 +3380,8 @@ function cycleActiveWorkoutSetType(exIdx, sIdx) {
   const s = w.exercises[exIdx].sets[sIdx];
   s.type = nextSetType(s.type);
   s.autoWeight = false;
-  if (s.type === 'R') s.hintText = `Rozgrzewka (${w.warmupRestSec}s)`;
-  else if (s.type === 'D') s.hintText = `Drop set (${w.warmupRestSec}s)`;
+  if (s.type === 'R') s.hintText = `Rozgrzewka (${Number(w.exercises[exIdx].restSec) >= 15 ? w.exercises[exIdx].restSec : w.warmupRestSec}s)`;
+  else if (s.type === 'D') s.hintText = `Drop set (${Number(w.exercises[exIdx].restSec) >= 15 ? w.exercises[exIdx].restSec : w.warmupRestSec}s)`;
   else s.hintText = `Cel (${s.repsRangeText || '8-10'})`;
   persistActiveWorkoutState();
   openActiveWorkoutModal(true);
@@ -3303,12 +3392,29 @@ function toggleSetDone(exIdx, sIdx) {
   const w = state.activeWorkout;
   const s = w.exercises[exIdx].sets[sIdx];
   s.done = !s.done;
+  if (s.done) s.skipped = false;
   s.doneAt = s.done ? Date.now() : null;
   if (s.done) {
     const isWarmup = s.type === 'R' || s.type === 'D';
-    const sec = isWarmup ? (w.warmupRestSec || 60) : (w.workingRestSec || 120);
-    const label = isWarmup ? 'Przerwa (Rozgrzewka)' : 'Przerwa (Seria robocza)';
+    const exercise = w.exercises[exIdx];
+    const sec = Number(exercise.restSec) >= 15
+      ? Number(exercise.restSec)
+      : (isWarmup ? (w.warmupRestSec || 60) : (w.workingRestSec || 120));
+    const label = exercise.restSec ? `Przerwa · ${exercise.name}` : (isWarmup ? 'Przerwa (Rozgrzewka)' : 'Przerwa (Seria robocza)');
     startRestTimer(sec, label);
+  }
+  persistActiveWorkoutState();
+  openActiveWorkoutModal(true);
+}
+
+function toggleSetSkipped(exIdx, sIdx) {
+  const w = state.activeWorkout;
+  if (!w || !w.exercises[exIdx] || !w.exercises[exIdx].sets[sIdx]) return;
+  const s = w.exercises[exIdx].sets[sIdx];
+  s.skipped = !s.skipped;
+  if (s.skipped) {
+    s.done = false;
+    s.doneAt = null;
   }
   persistActiveWorkoutState();
   openActiveWorkoutModal(true);
@@ -3342,7 +3448,7 @@ function addExtraSet(exIdx, setType = 'N') {
     done: false,
     autoWeight,
     prevText: '—',
-    hintText: setType === 'R' ? `Rozgrzewka (${w.warmupRestSec}s)` : (setType === 'D' ? `Drop set (${w.warmupRestSec}s)` : `Cel (${rangeText})`)
+    hintText: setType === 'R' ? `Rozgrzewka (${Number(ex.restSec) >= 15 ? ex.restSec : w.warmupRestSec}s)` : (setType === 'D' ? `Drop set (${Number(ex.restSec) >= 15 ? ex.restSec : w.warmupRestSec}s)` : `Cel (${rangeText})`)
   });
   persistActiveWorkoutState();
   openActiveWorkoutModal(true);
@@ -3382,8 +3488,8 @@ function prepareWorkoutSummaryModal() {
   const progressions = [];
 
   w.exercises.forEach(ex => {
-    const doneSets = ex.sets.filter(s => s.done && (Number(s.weight) > 0 || Number(s.reps) > 0));
-    const usedSets = doneSets.length ? doneSets : ex.sets.filter(s => Number(s.weight) > 0 || Number(s.reps) > 0);
+    // Nie zaliczaj zaplanowanych, ale niezaznaczonych serii.
+    const usedSets = ex.sets.filter(s => s.done === true && !s.skipped && (Number(s.weight) > 0 || Number(s.reps) > 0));
 
     usedSets.forEach(s => {
       totalSets++;
@@ -3394,6 +3500,8 @@ function prepareWorkoutSummaryModal() {
     if (usedSets.length) {
       cleanedExercises.push({
         exId: ex.exId,
+        routineExerciseId: ex.routineExerciseId || null,
+        individual: Boolean(ex.individual),
         name: ex.name,
         bodyPart: ex.bodyPart || 'Klatka',
         secondaryMuscles: ex.secondaryMuscles || [],
@@ -3401,6 +3509,7 @@ function prepareWorkoutSummaryModal() {
           type: s.type || 'N',
           weight: Number(s.weight) || 0,
           reps: Number(s.reps) || 0,
+          done: true,
           repsRangeText: s.repsRangeText || '8-10'
         }))
       });
@@ -3418,6 +3527,9 @@ function prepareWorkoutSummaryModal() {
         if (hitLimitAll && topWorkingWeight > 0) {
           progressions.push({
             exId: ex.exId,
+            routineId: w.routineId,
+            routineExerciseId: ex.routineExerciseId || null,
+            individual: Boolean(ex.individual),
             name: ex.name,
             currentWeight: topWorkingWeight,
             achievedRepsText: workingUsed.map(ws => `${ws.weight}kg×${ws.reps}`).join(', '),
@@ -3558,30 +3670,52 @@ async function confirmAndSaveWorkoutSummary() {
     exercises: sum.exercises
   });
 
-  const progressedIds = new Set();
+  const progressedGlobalIds = new Set();
+  const routineUpdates = new Map();
+
   for (const prog of sum.progressions) {
-    if (prog.exId && prog.proposedWeight > 0) {
-      progressedIds.add(prog.exId);
-      const dbEx = await db.exercises.get(prog.exId);
-      if (dbEx) {
-        await db.exercises.update(prog.exId, {
-          nextTargetWeight: prog.proposedWeight,
-          sessions: (dbEx.sessions || 0) + 1
-        });
+    if (prog.individual && prog.routineExerciseId) {
+      const routine = routineUpdates.get(prog.routineId) || await db.routines.get(prog.routineId);
+      if (routine) {
+        const exercises = (routine.exercises || []).map(item => item.instanceId === prog.routineExerciseId
+          ? { ...item, nextTargetWeight: prog.proposedWeight }
+          : item);
+        routineUpdates.set(prog.routineId, { ...routine, exercises });
       }
+    } else if (prog.exId && prog.proposedWeight > 0) {
+      progressedGlobalIds.add(prog.exId);
+      const dbEx = await db.exercises.get(prog.exId);
+      if (dbEx) await db.exercises.update(prog.exId, {
+        nextTargetWeight: prog.proposedWeight,
+        sessions: (dbEx.sessions || 0) + 1
+      });
     }
   }
 
+  // Dla ćwiczeń indywidualnych czyścimy/aktualizujemy progresję tylko w danym wystąpieniu rutyny.
   for (const ex of sum.exercises) {
-    if (ex.exId && !progressedIds.has(ex.exId)) {
-      const dbEx = await db.exercises.get(ex.exId);
-      if (dbEx) {
-        await db.exercises.update(ex.exId, {
-          nextTargetWeight: null,
-          sessions: (dbEx.sessions || 0) + 1
-        });
+    if (ex.individual && ex.routineExerciseId) {
+      const routine = routineUpdates.get(sum.routineId) || await db.routines.get(sum.routineId);
+      if (routine) {
+        const hasProgression = sum.progressions.some(p => p.individual && p.routineExerciseId === ex.routineExerciseId);
+        if (!hasProgression) {
+          const exercises = (routine.exercises || []).map(item => item.instanceId === ex.routineExerciseId
+            ? { ...item, nextTargetWeight: null }
+            : item);
+          routineUpdates.set(sum.routineId, { ...routine, exercises });
+        }
       }
+    } else if (ex.exId && !progressedGlobalIds.has(ex.exId)) {
+      const dbEx = await db.exercises.get(ex.exId);
+      if (dbEx) await db.exercises.update(ex.exId, {
+        nextTargetWeight: null,
+        sessions: (dbEx.sessions || 0) + 1
+      });
     }
+  }
+
+  for (const [routineId, routine] of routineUpdates) {
+    await db.routines.update(routineId, { exercises: routine.exercises });
   }
 
   const activePlan = await db.plans.where('active').equals(1).first();
